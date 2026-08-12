@@ -31,10 +31,15 @@ export async function fetchUsers(): Promise<User[]> {
 }
 
 export async function addCustomUser(userObj: Partial<User>): Promise<User> {
+  const nameTrim = (userObj.name || '').trim();
+  if (localUsersStore.some(u => u.name.trim().toLowerCase() === nameTrim.toLowerCase())) {
+    throw new Error(`You have entered the same name: "${nameTrim}". A user profile with this name already exists.`);
+  }
+
   const newUser: User = {
     id: userObj.id || `U-${Date.now().toString().slice(-4)}`,
     org_id: userObj.org_id || 'supra',
-    name: userObj.name || 'Custom User',
+    name: nameTrim || 'Custom User',
     role: userObj.role || 'VIEWER',
     department: userObj.department || 'pharmacy',
     ceiling_level: userObj.ceiling_level || 12,
@@ -54,8 +59,14 @@ export async function addCustomUser(userObj: Partial<User>): Promise<User> {
         localUsersStore.push(data.user);
         return data.user;
       }
+    } else {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `You have entered the same name: "${nameTrim}". A user profile with this name already exists.`);
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err.message && (err.message.includes('entered the same name') || err.message.includes('already exists'))) {
+      throw err;
+    }
     console.warn('Backend API offline, saved user locally.');
   }
 

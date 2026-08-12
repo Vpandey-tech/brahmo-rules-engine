@@ -30,25 +30,38 @@ export const UserSelector: React.FC<UserSelectorProps> = ({
   const [newUserRole, setNewUserRole] = useState('VIEWER');
   const [newUserDept, setNewUserDept] = useState('pharmacy');
   const [newUserCeiling, setNewUserCeiling] = useState(12);
+  const [nameError, setNameError] = useState<string | null>(null);
 
   const selectedUser = users.find((u) => u.id === selectedUserId) || users[0];
 
-  const handleCreateUser = (e: React.FormEvent) => {
+  const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newUserName) return;
-    const newId = `U-${Date.now().toString().slice(-4)}`;
-    onAddUser({
-      id: newId,
-      org_id: 'supra',
-      name: newUserName,
-      role: newUserRole,
-      department: newUserDept,
-      ceiling_level: newUserCeiling,
-      compliance_clearance: newUserRole === 'AUDITOR' ? ['MNPI', 'CONFIDENTIAL'] : [],
-    });
-    onSelectUser(newId);
-    setShowAddModal(false);
-    setNewUserName('');
+    const trimmedName = newUserName.trim();
+    if (!trimmedName) return;
+
+    if (users.some((u) => u.name.trim().toLowerCase() === trimmedName.toLowerCase())) {
+      setNameError(`You have entered the same name: "${trimmedName}". A user profile with this name already exists.`);
+      return;
+    }
+
+    try {
+      const newId = `U-${Date.now().toString().slice(-4)}`;
+      await onAddUser({
+        id: newId,
+        org_id: 'supra',
+        name: trimmedName,
+        role: newUserRole,
+        department: newUserDept,
+        ceiling_level: newUserCeiling,
+        compliance_clearance: newUserRole === 'AUDITOR' ? ['MNPI', 'CONFIDENTIAL'] : [],
+      });
+      onSelectUser(newId);
+      setShowAddModal(false);
+      setNewUserName('');
+      setNameError(null);
+    } catch (err: any) {
+      setNameError(err.message || `You have entered the same name: "${trimmedName}". A user profile with this name already exists.`);
+    }
   };
 
   return (
@@ -180,6 +193,16 @@ export const UserSelector: React.FC<UserSelectorProps> = ({
             </p>
 
             <form onSubmit={handleCreateUser} className="space-y-3">
+              {nameError && (
+                <div className="bg-rose-950/90 border border-rose-600/80 text-rose-200 p-3.5 rounded-xl text-xs flex items-start gap-2.5 shadow-lg">
+                  <span className="text-base font-bold text-rose-400">⚠️</span>
+                  <div>
+                    <div className="font-bold text-rose-100 uppercase tracking-wide">Duplicate Name Error</div>
+                    <div className="mt-0.5 text-rose-200">{nameError}</div>
+                  </div>
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-400 mb-1">Full Name</label>
                 <input
@@ -187,7 +210,7 @@ export const UserSelector: React.FC<UserSelectorProps> = ({
                   required
                   placeholder="e.g. Quality Officer Priya"
                   value={newUserName}
-                  onChange={(e) => setNewUserName(e.target.value)}
+                  onChange={(e) => { setNameError(null); setNewUserName(e.target.value); }}
                   className="w-full bg-slate-800 border border-slate-700 text-white rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-emerald-500"
                 />
               </div>

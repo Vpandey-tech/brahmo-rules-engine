@@ -403,41 +403,61 @@ function DAGViewer({ hierarchy, data }: { hierarchy: HierarchyLevel[]; data: Can
 }
 
 // ─── ADD USER MODAL ───────────────────────────────────────────────────────────
-function AddUserModal({ onAdd, onClose }: { onAdd: (u: Partial<User>) => void; onClose: () => void }) {
+function AddUserModal({ users, onAdd, onClose }: { users: User[]; onAdd: (u: Partial<User>) => Promise<void> | void; onClose: () => void }) {
   const [form, setForm] = useState({ name: '', role: 'VIEWER', department: 'pharmacy', ceiling_level: 12 });
+  const [nameError, setNameError] = useState<string | null>(null);
   const up = (k: string, v: string | number) => setForm(f => ({ ...f, [k]: v }));
 
-  const handle = (e: React.FormEvent) => {
+  const handle = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.name.trim()) return;
-    const id = `U-${Date.now().toString().slice(-4)}`;
-    onAdd({ id, org_id: 'supra', ...form, ceiling_level: Number(form.ceiling_level), compliance_clearance: [] });
-    onClose();
+    const trimmedName = form.name.trim();
+    if (!trimmedName) return;
+
+    if (users.some(u => u.name.trim().toLowerCase() === trimmedName.toLowerCase())) {
+      setNameError(`You have entered the same name: "${trimmedName}". A user profile with this name already exists.`);
+      return;
+    }
+
+    try {
+      const id = `U-${Date.now().toString().slice(-4)}`;
+      await onAdd({ id, org_id: 'supra', ...form, name: trimmedName, ceiling_level: Number(form.ceiling_level), compliance_clearance: [] });
+      setNameError(null);
+      onClose();
+    } catch (err: any) {
+      setNameError(err.message || `You have entered the same name: "${trimmedName}". A user profile with this name already exists.`);
+    }
   };
 
   return (
     <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-full max-w-sm shadow-2xl">
-        <div className="flex items-center justify-between mb-5">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-full max-w-sm shadow-2xl space-y-4">
+        <div className="flex items-center justify-between">
           <h3 className="text-base font-bold text-white">Add Unseen Profile</h3>
           <button onClick={onClose} className="text-slate-500 hover:text-white transition-colors"><Icon.X /></button>
         </div>
+
+        {nameError && (
+          <div className="bg-rose-950/90 border border-rose-600/80 text-rose-200 p-3.5 rounded-xl text-xs flex items-start gap-2.5 shadow-lg">
+            <span className="text-base font-bold text-rose-400">⚠️</span>
+            <div>
+              <div className="font-bold text-rose-100 uppercase tracking-wide">Duplicate Name Error</div>
+              <div className="mt-0.5 text-rose-200">{nameError}</div>
+            </div>
+          </div>
+        )}
+
         <form onSubmit={handle} className="space-y-3.5">
-          {[
-            { label: 'Name', key: 'name', type: 'text', placeholder: 'e.g. Dr. Radha Kumar' },
-          ].map(f => (
-            <label key={f.key} className="block">
-              <span className="text-xs font-semibold text-slate-400 uppercase tracking-wide">{f.label}</span>
-              <input
-                required
-                type={f.type}
-                placeholder={f.placeholder}
-                value={(form as any)[f.key]}
-                onChange={e => up(f.key, e.target.value)}
-                className="mt-1 w-full bg-slate-800 border border-slate-700 text-white text-sm rounded-lg px-3 py-2 outline-none focus:border-indigo-500 transition-colors placeholder-slate-600"
-              />
-            </label>
-          ))}
+          <label className="block">
+            <span className="text-xs font-semibold text-slate-400 uppercase tracking-wide">Name</span>
+            <input
+              required
+              type="text"
+              placeholder="e.g. Dr. Radha Kumar"
+              value={form.name}
+              onChange={e => { setNameError(null); up('name', e.target.value); }}
+              className="mt-1 w-full bg-slate-800 border border-slate-700 text-white text-sm rounded-lg px-3 py-2 outline-none focus:border-indigo-500 transition-colors placeholder-slate-600"
+            />
+          </label>
           <label className="block">
             <span className="text-xs font-semibold text-slate-400 uppercase tracking-wide">Role</span>
             <select value={form.role} onChange={e => up('role', e.target.value)}
@@ -701,7 +721,7 @@ export default function Home() {
       </footer>
 
       {/* ── MODAL ── */}
-      {showModal && <AddUserModal onAdd={handleAddUser} onClose={() => setShowModal(false)} />}
+      {showModal && <AddUserModal users={users} onAdd={handleAddUser} onClose={() => setShowModal(false)} />}
 
     </div>
   );

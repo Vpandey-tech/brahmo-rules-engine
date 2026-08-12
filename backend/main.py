@@ -70,6 +70,14 @@ def get_users():
 @app.post("/api/users/add")
 def add_user(req: AddUserRequest):
     """Add a new user profile dynamically (test unseen user feature)."""
+    existing_users = db.get_all_users()
+    req_name_clean = req.name.strip().lower()
+    for u in existing_users:
+        if u.get('name', '').strip().lower() == req_name_clean:
+            raise HTTPException(
+                status_code=400, 
+                detail=f"You have entered the same name: '{req.name}'. A user profile with this name already exists."
+            )
     user_data = req.dict()
     db.add_user(user_data)
     return {"status": "success", "user": db.get_user(req.id)}
