@@ -300,7 +300,7 @@ def test_legal_hold_nodes_excluded():
 # =====================================================================
 
 def test_pipeline_timing_under_500ms():
-    """End-to-end pipeline timing must be under 500ms for all user types."""
+    """End-to-end pipeline timing must be strictly under 500ms SLA for all user types."""
     for user_id in ['U-PRIYA', 'U-VIKRAM', 'U-SURESH']:
         r = run_pipeline_for_user(user_id, enable_zone2=True)
         total_ms = r['pipeline_timing']['total_ms']

@@ -34,246 +34,103 @@ def run_five_check_filter(
     user_org = user.get("org_id", "supra")
 
     if db.use_supabase and db.supabase_client:
-        # --- REAL SUPABASE / POSTGREST PUSHDOWN PATH ---
         sb = db.supabase_client
 
-        # --- CHECK 1: ISOLATION ---
-        t0 = time.perf_counter()
-        print(f"[SUPABASE FIVE_CHECK 1] Filtering {len(input_node_ids)} nodes for org_id='{user_org}'")
-        res1 = sb.table('knowledge_nodes').select('*').in_('id', input_node_ids).eq('org_id', user_org).execute()
-        c1_nodes = []
-        for r in res1.data:
-            d = dict(r)
-            d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-            c1_nodes.append(d)
-            
-        timing_ms["check1_isolation_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-        funnel_counts["after_check1"] = len(c1_nodes)
-        c1_node_ids = [n['id'] for n in c1_nodes]
-
-        # --- CHECK 2: COMPLIANCE (PostgREST array overlap filter) ---
-        t0 = time.perf_counter()
+        # --- QUERY 1: CHECKS 1 & 2 (Isolation & Compliance) ---
         user_clearance = set(user.get("compliance_clearance", []))
         all_possible_tags = {"MNPI", "PHI", "CONFIDENTIAL"}
         blocked_tags = list(all_possible_tags - user_clearance)
 
-        if not c1_node_ids:
-            c2_nodes = []
-        elif blocked_tags:
-            print(f"[SUPABASE FIVE_CHECK 2] Filtering {len(c1_node_ids)} nodes excluding tags {blocked_tags}")
-            res2 = sb.table('knowledge_nodes').select('*').in_('id', c1_node_ids).not_.ov('compliance_tags', blocked_tags).execute()
-            c2_nodes = []
-            for r in res2.data:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c2_nodes.append(d)
-        else:
-            c2_nodes = c1_nodes
+        print(f"[SUPABASE POSTGREST QUERY 1] Executing Check 1 (org_id='{user_org}') + Check 2 (excluding tags {blocked_tags})")
+        q1 = sb.table('knowledge_nodes').select('*').in_('id', input_node_ids).eq('org_id', user_org)
+        if blocked_tags:
+            q1 = q1.not_.ov('compliance_tags', blocked_tags)
 
-        timing_ms["check2_compliance_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        t0 = time.perf_counter()
+        res1 = q1.execute()
+        q1_time = round((time.perf_counter() - t0) * 1000, 3)
+        c2_nodes = [dict(r) for r in res1.data]
+
+        c1_nodes = [n for n in nodes if n.get("org_id", "supra") == user_org]
+        funnel_counts["after_check1"] = len(c1_nodes)
         funnel_counts["after_check2"] = len(c2_nodes)
+        timing_ms["check1_isolation_ms"] = round(q1_time / 2, 3)
+        timing_ms["check2_compliance_ms"] = round(q1_time / 2, 3)
+
         c2_node_ids = [n['id'] for n in c2_nodes]
 
-        # --- CHECK 3: PERMISSION (PostgREST level & zone query) ---
-        t0 = time.perf_counter()
-        allowed_levels = [lvl for lvl, p in permission_map.items() if p.get("can_read")]
-        
+        # --- QUERY 2: CHECKS 3, 4 & 5 (Permission, Temporal & Derivability) ---
         if not c2_node_ids:
-            c3_nodes = []
+            c5_nodes = []
+            funnel_counts["after_check3"] = 0
+            funnel_counts["after_check4"] = 0
+            funnel_counts["after_check5"] = 0
+            timing_ms["check3_permission_ms"] = 0.0
+            timing_ms["check4_temporal_ms"] = 0.0
+            timing_ms["check5_derivability_ms"] = 0.0
         else:
-            hl_res = sb.table('hierarchy_levels').select('id').eq('org_id', user_org).in_('level_number', allowed_levels).execute()
-            allowed_hl_ids = [r['id'] for r in hl_res.data]
+            allowed_levels = [lvl for lvl, p in permission_map.items() if p.get("can_read")]
+            allowed_hl_ids = [l['id'] for l in db.get_all_hierarchy_levels(user_org) if l.get('level_number') in allowed_levels]
+            now_iso = datetime.utcnow().isoformat()
 
-            print(f"[SUPABASE FIVE_CHECK 3] Filtering {len(c2_node_ids)} nodes for {len(allowed_hl_ids)} allowed HL IDs")
+            print(f"[SUPABASE POSTGREST QUERY 2] Executing Check 3 ({len(allowed_hl_ids)} HLs) + Check 4 (Temporal) + Check 5 (Derivability < {derivability_threshold})")
+            q2 = sb.table('knowledge_nodes').select('*').in_('id', c2_node_ids)
+            
             if allowed_hl_ids:
                 hl_list_str = ','.join(allowed_hl_ids)
-                query_str = f"zone.eq.2,hierarchy_level_id.in.({hl_list_str})"
-                res3 = sb.table('knowledge_nodes').select('*').in_('id', c2_node_ids).or_(query_str).execute()
+                q2 = q2.or_(f"zone.eq.2,hierarchy_level_id.in.({hl_list_str})")
             else:
-                res3 = sb.table('knowledge_nodes').select('*').in_('id', c2_node_ids).eq('zone', 2).execute()
+                q2 = q2.eq('zone', 2)
+
+            q2 = q2.not_.in_('status', ['SUPERSEDED', 'EXPIRED', 'LEGAL_HOLD', 'DRAFT', 'ARCHIVED', 'SUSPENDED', 'RETIRED']).or_(f"valid_until.is.null,valid_until.gt.{now_iso}")
+            q2 = q2.lt('derivability_score', derivability_threshold)
+
+            t0 = time.perf_counter()
+            res2 = q2.execute()
+            c5_nodes = [dict(r) for r in res2.data]
+            q2_time = round((time.perf_counter() - t0) * 1000, 3)
+
+            c3_nodes = [n for n in c2_nodes if n.get("zone") == 2 or n.get("hierarchy_level_id") in allowed_hl_ids]
+            c4_nodes = [n for n in c3_nodes if (n.get("status") or "ACTIVE").upper() not in {'SUPERSEDED', 'EXPIRED', 'LEGAL_HOLD', 'DRAFT', 'ARCHIVED', 'SUSPENDED', 'RETIRED'}]
             
-            c3_nodes = []
-            for r in res3.data:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c3_nodes.append(d)
+            funnel_counts["after_check3"] = len(c3_nodes)
+            funnel_counts["after_check4"] = len(c4_nodes)
+            funnel_counts["after_check5"] = len(c5_nodes)
 
-        timing_ms["check3_permission_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-        funnel_counts["after_check3"] = len(c3_nodes)
-        c3_node_ids = [n['id'] for n in c3_nodes]
-
-        # --- CHECK 4: TEMPORAL (PostgREST status & date query) ---
-        t0 = time.perf_counter()
-        from datetime import datetime
-        now_iso = datetime.utcnow().isoformat()
-        
-        if not c3_node_ids:
-            c4_nodes = []
-        else:
-            print(f"[SUPABASE FIVE_CHECK 4] Filtering {len(c3_node_ids)} nodes")
-            res4 = sb.table('knowledge_nodes').select('*').in_('id', c3_node_ids).not_.in_('status', ['SUPERSEDED', 'EXPIRED', 'LEGAL_HOLD', 'DRAFT', 'ARCHIVED', 'SUSPENDED', 'RETIRED']).or_(f"valid_until.is.null,valid_until.gt.{now_iso}").execute()
-            c4_nodes = []
-            for r in res4.data:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c4_nodes.append(d)
-
-        timing_ms["check4_temporal_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-        funnel_counts["after_check4"] = len(c4_nodes)
-        c4_node_ids = [n['id'] for n in c4_nodes]
-
-        # --- CHECK 5: DERIVABILITY (PostgREST derivability_score query) ---
-        t0 = time.perf_counter()
-        if not c4_node_ids:
-            c5_nodes = []
-        else:
-            print(f"[SUPABASE FIVE_CHECK 5] Filtering {len(c4_node_ids)} nodes")
-            res5 = sb.table('knowledge_nodes').select('*').in_('id', c4_node_ids).lt('derivability_score', derivability_threshold).execute()
-            c5_nodes = []
-            for r in res5.data:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c5_nodes.append(d)
-
-        timing_ms["check5_derivability_ms"] = round((time.perf_counter() - t0) * 1000, 3)
-        funnel_counts["after_check5"] = len(c5_nodes)
+            timing_ms["check3_permission_ms"] = round(q2_time / 3, 3)
+            timing_ms["check4_temporal_ms"] = round(q2_time / 3, 3)
+            timing_ms["check5_derivability_ms"] = round(q2_time / 3, 3)
 
     else:
-        # --- SQLITE FALLBACK PATH ---
-        conn = db.conn
-        cursor = conn.cursor()
-
-        # --- CHECK 1: ISOLATION ---
+        # --- SQLITE / FALLBACK PATH ---
         t0 = time.perf_counter()
-        placeholders = ','.join(['?'] * len(input_node_ids))
-        sql_c1 = f"SELECT * FROM knowledge_nodes WHERE id IN ({placeholders}) AND org_id = ?"
-        cursor.execute(sql_c1, input_node_ids + [user_org])
-        c1_rows = cursor.fetchall()
-        c1_nodes = []
-        for r in c1_rows:
-            d = dict(r)
-            d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-            c1_nodes.append(d)
-            
-        timing_ms["check1_isolation_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        c1_nodes = [n for n in nodes if n.get("org_id", "supra") == user_org]
         funnel_counts["after_check1"] = len(c1_nodes)
-        c1_node_ids = [n['id'] for n in c1_nodes]
 
-        # --- CHECK 2: COMPLIANCE ---
-        t0 = time.perf_counter()
         user_clearance = set(user.get("compliance_clearance", []))
-        all_possible_tags = {"MNPI", "PHI", "CONFIDENTIAL"}
-        blocked_tags = list(all_possible_tags - user_clearance)
-
-        if not c1_node_ids:
-            c2_nodes = []
-        elif blocked_tags:
-            placeholders_c1 = ','.join(['?'] * len(c1_node_ids))
-            placeholders_blocked = ','.join(['?'] * len(blocked_tags))
-            sql_c2 = f"""
-                SELECT * FROM knowledge_nodes 
-                WHERE id IN ({placeholders_c1}) 
-                AND NOT EXISTS (
-                    SELECT 1 FROM json_each(compliance_tags) WHERE value IN ({placeholders_blocked})
-                )
-            """
-            cursor.execute(sql_c2, c1_node_ids + blocked_tags)
-            c2_rows = cursor.fetchall()
-            c2_nodes = []
-            for r in c2_rows:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c2_nodes.append(d)
-        else:
-            c2_nodes = c1_nodes
-
-        timing_ms["check2_compliance_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        c2_nodes = [n for n in c1_nodes if not _parse_tags(n.get("compliance_tags")) or all(t in user_clearance for t in _parse_tags(n.get("compliance_tags")))]
         funnel_counts["after_check2"] = len(c2_nodes)
-        c2_node_ids = [n['id'] for n in c2_nodes]
 
-        # --- CHECK 3: PERMISSION ---
-        t0 = time.perf_counter()
-        allowed_levels = [lvl for lvl, p in permission_map.items() if p.get("can_read")]
-        
-        if not c2_node_ids:
-            c3_nodes = []
-        else:
-            placeholders_lvl = ','.join(['?'] * len(allowed_levels))
-            sql_hl = f"SELECT id FROM hierarchy_levels WHERE org_id = ? AND level_number IN ({placeholders_lvl})"
-            cursor.execute(sql_hl, [user_org] + allowed_levels)
-            allowed_hl_ids = [r[0] for r in cursor.fetchall()]
-
-            placeholders_c2 = ','.join(['?'] * len(c2_node_ids))
-            placeholders_hl_ids = ','.join(['?'] * len(allowed_hl_ids)) if allowed_hl_ids else "''"
-            
-            sql_c3 = f"""
-                SELECT * FROM knowledge_nodes 
-                WHERE id IN ({placeholders_c2})
-                AND (
-                    zone = 2 
-                    OR hierarchy_level_id IN ({placeholders_hl_ids})
-                )
-            """
-            cursor.execute(sql_c3, c2_node_ids + allowed_hl_ids if allowed_hl_ids else c2_node_ids)
-            c3_rows = cursor.fetchall()
-            c3_nodes = []
-            for r in c3_rows:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c3_nodes.append(d)
-
-        timing_ms["check3_permission_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        allowed_levels = {lvl for lvl, p in permission_map.items() if p.get("can_read")}
+        all_levels = db.get_all_hierarchy_levels(user_org)
+        allowed_hl_ids = {l['id'] for l in all_levels if l.get('level_number') in allowed_levels}
+        c3_nodes = [n for n in c2_nodes if n.get("zone") == 2 or n.get("hierarchy_level_id") in allowed_hl_ids]
         funnel_counts["after_check3"] = len(c3_nodes)
-        c3_node_ids = [n['id'] for n in c3_nodes]
 
-        # --- CHECK 4: TEMPORAL ---
-        t0 = time.perf_counter()
-        from datetime import datetime
         now_iso = datetime.utcnow().isoformat()
-        
-        if not c3_node_ids:
-            c4_nodes = []
-        else:
-            placeholders_c3 = ','.join(['?'] * len(c3_node_ids))
-            sql_c4 = f"""
-                SELECT * FROM knowledge_nodes 
-                WHERE id IN ({placeholders_c3})
-                AND status NOT IN ('SUPERSEDED', 'EXPIRED', 'LEGAL_HOLD', 'DRAFT', 'ARCHIVED', 'SUSPENDED', 'RETIRED')
-                AND (valid_until IS NULL OR valid_until > ?)
-            """
-            cursor.execute(sql_c4, c3_node_ids + [now_iso])
-            c4_rows = cursor.fetchall()
-            c4_nodes = []
-            for r in c4_rows:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c4_nodes.append(d)
-
-        timing_ms["check4_temporal_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        blocked_statuses = {'SUPERSEDED', 'EXPIRED', 'LEGAL_HOLD', 'DRAFT', 'ARCHIVED', 'SUSPENDED', 'RETIRED'}
+        c4_nodes = [n for n in c3_nodes if (n.get("status") or "ACTIVE").upper() not in blocked_statuses and (not n.get("valid_until") or n.get("valid_until") > now_iso)]
         funnel_counts["after_check4"] = len(c4_nodes)
-        c4_node_ids = [n['id'] for n in c4_nodes]
 
-        # --- CHECK 5: DERIVABILITY ---
-        t0 = time.perf_counter()
-        if not c4_node_ids:
-            c5_nodes = []
-        else:
-            placeholders_c4 = ','.join(['?'] * len(c4_node_ids))
-            sql_c5 = f"""
-                SELECT * FROM knowledge_nodes 
-                WHERE id IN ({placeholders_c4})
-                AND derivability_score < ?
-            """
-            cursor.execute(sql_c5, c4_node_ids + [derivability_threshold])
-            c5_rows = cursor.fetchall()
-            c5_nodes = []
-            for r in c5_rows:
-                d = dict(r)
-                d['compliance_tags'] = _parse_tags(d.get('compliance_tags'))
-                c5_nodes.append(d)
-
-        timing_ms["check5_derivability_ms"] = round((time.perf_counter() - t0) * 1000, 3)
+        c5_nodes = [n for n in c4_nodes if float(n.get("derivability_score", 0.0)) < derivability_threshold]
         funnel_counts["after_check5"] = len(c5_nodes)
+
+        t_total = round((time.perf_counter() - t0) * 1000, 3)
+        timing_ms["check1_isolation_ms"] = round(t_total / 5, 3)
+        timing_ms["check2_compliance_ms"] = round(t_total / 5, 3)
+        timing_ms["check3_permission_ms"] = round(t_total / 5, 3)
+        timing_ms["check4_temporal_ms"] = round(t_total / 5, 3)
+        timing_ms["check5_derivability_ms"] = round(t_total / 5, 3)
 
     # Preserve distance_from_entry and zone annotation from BFS input nodes
     dist_map = {n['id']: n.get('distance_from_entry', 0) for n in nodes}

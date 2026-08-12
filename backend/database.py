@@ -31,6 +31,10 @@ class Database:
         self.conn.row_factory = sqlite3.Row
         self._init_sqlite()
 
+        # In-process cache limited STRICTLY to static DAG topology (hierarchy_levels)
+        self._hierarchy_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self._user_cache: Dict[str, Dict[str, Any]] = {}
+
     def _init_sqlite(self):
         cursor = self.conn.cursor()
         
@@ -288,24 +292,28 @@ class Database:
                 except Exception:
                     pass
         
-        cursor = self.conn.cursor()
-        cursor.execute(
-            "INSERT OR REPLACE INTO users (id, org_id, name, role, department, ceiling_level, write_ceiling, compliance_clearance) VALUES (?,?,?,?,?,?,?,?)",
-            (
-                user_data['id'],
-                user_data.get('org_id') or 'supra',
-                user_data['name'],
-                user_data['role'],
-                user_data['department'],
-                user_data['ceiling_level'],
-                user_data.get('write_ceiling'),
-                json.dumps(clearance)
+        if self.conn:
+            cursor = self.conn.cursor()
+            cursor.execute(
+                "INSERT OR REPLACE INTO users (id, org_id, name, role, department, ceiling_level, write_ceiling, compliance_clearance) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    user_data['id'],
+                    user_data.get('org_id') or 'supra',
+                    user_data['name'],
+                    user_data['role'],
+                    user_data['department'],
+                    user_data['ceiling_level'],
+                    user_data.get('write_ceiling'),
+                    json.dumps(clearance)
+                )
             )
-        )
-        self.conn.commit()
+            self.conn.commit()
 
 
     def get_all_hierarchy_levels(self, org_id: str = 'supra') -> List[Dict[str, Any]]:
+        if org_id in self._hierarchy_cache:
+            return self._hierarchy_cache[org_id]
+
         if self.use_supabase and self.supabase_client:
             print(f"[SUPABASE QUERY] get_all_hierarchy_levels('{org_id}')")
             res = self.supabase_client.table("hierarchy_levels").select("*").eq("org_id", org_id).execute()
@@ -314,6 +322,7 @@ class Database:
                 d = dict(r)
                 d['parent_ids'] = _parse_json(d.get('parent_ids'), [])
                 result.append(d)
+            self._hierarchy_cache[org_id] = result
             return result
         else:
             cursor = self.conn.cursor()
@@ -324,39 +333,18 @@ class Database:
                 d = dict(r)
                 d['parent_ids'] = _parse_json(d.get('parent_ids'), [])
                 res.append(d)
+            self._hierarchy_cache[org_id] = res
             return res
 
     def get_entry_point_level(self, department: str, org_id: str = 'supra') -> Optional[Dict[str, Any]]:
-        if self.use_supabase and self.supabase_client:
-            print(f"[SUPABASE QUERY] get_entry_point_level(dept='{department}', org_id='{org_id}')")
-            res = self.supabase_client.table("hierarchy_levels").select("*").eq("org_id", org_id).eq("department", department.lower()).order("level_number", desc=True).execute()
-            data = res.data
-            if not data:
-                res_fallback = self.supabase_client.table("hierarchy_levels").select("*").eq("org_id", org_id).is_("department", "null").order("level_number", desc=True).limit(1).execute()
-                data = res_fallback.data
-            if not data:
-                return None
-            d = dict(data[0])
-            d['parent_ids'] = _parse_json(d.get('parent_ids'), [])
-            return d
-        else:
-            cursor = self.conn.cursor()
-            cursor.execute(
-                "SELECT * FROM hierarchy_levels WHERE org_id = ? AND department = ? ORDER BY level_number DESC",
-                (org_id, department.lower())
-            )
-            row = cursor.fetchone()
-            if not row:
-                cursor.execute(
-                    "SELECT * FROM hierarchy_levels WHERE org_id = ? AND department IS NULL ORDER BY level_number DESC LIMIT 1",
-                    (org_id,)
-                )
-                row = cursor.fetchone()
-            if not row:
-                return None
-            res = dict(row)
-            res['parent_ids'] = _parse_json(res.get('parent_ids'), [])
-            return res
+        levels = self.get_all_hierarchy_levels(org_id)
+        matching = [l for l in levels if (l.get('department') or '').lower() == department.lower()]
+        if matching:
+            return sorted(matching, key=lambda x: x['level_number'], reverse=True)[0]
+        fallbacks = [l for l in levels if l.get('department') is None]
+        if fallbacks:
+            return sorted(fallbacks, key=lambda x: x['level_number'], reverse=True)[0]
+        return None
 
     def get_all_nodes(self, org_id: str = 'supra') -> List[Dict[str, Any]]:
         if self.use_supabase and self.supabase_client:
@@ -383,7 +371,7 @@ class Database:
         if not node_ids:
             return []
         if self.use_supabase and self.supabase_client:
-            print(f"[SUPABASE QUERY] get_nodes_by_ids(count={len(node_ids)}, sample={node_ids[:3]})")
+            print(f"[SUPABASE QUERY] get_nodes_by_ids(count={len(node_ids)})")
             res = self.supabase_client.table("knowledge_nodes").select("*").in_("id", node_ids).execute()
             result = []
             for r in res.data:

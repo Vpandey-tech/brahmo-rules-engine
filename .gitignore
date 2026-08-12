@@ -31,11 +31,16 @@ frontend/.cache/
 Thumbs.db
 desktop.ini
 
-# Assessment docs (provided separately)
+# Assessment docs & internal scripts (provided separately / internal)
 ASSESSMENT_01_BFS_Traversal_5Check_Filter.md
 ASSESSMENT_01_SETUP_GUIDE.md
+docs/loom_script.md
+docs/loom*.md
 
 # Misc
 *.log
 *.tmp
 .kombai/
+scratch/
+
+
