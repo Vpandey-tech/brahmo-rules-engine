@@ -1,0 +1,41 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+*.pytest_tmp
+
+# Environment secrets — NEVER commit
+.env
+
+# Node.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/.cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Assessment docs (provided separately)
+ASSESSMENT_01_BFS_Traversal_5Check_Filter.md
+ASSESSMENT_01_SETUP_GUIDE.md
+
+# Misc
+*.log
+*.tmp
+.kombai/
